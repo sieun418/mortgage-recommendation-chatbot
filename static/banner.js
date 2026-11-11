@@ -48,9 +48,6 @@ sun.shadow.camera.bottom = -10;
 sun.shadow.normalBias = 0.1;
 scene.add(sun);
 
-// Optional: 조명 helper (개발용)
-//const shadowHelper = new THREE.CameraHelper(sun.shadow.camera);
-//scene.add(shadowHelper);
 
 // AmbientLight
 const ambient = new THREE.AmbientLight(0x404040, 5);
@@ -124,12 +121,6 @@ function animate() {
         // optional: 살짝 회전도 줘서 활발하게 보이게
         characterRef.rotation.y = -Math.PI/2 + Math.sin(elapsed * 2) * 0.1;
     }
-
-//    // ---- 화면 좌우 살짝 흔들기 ----
-//    const camAmplitude = 0.2; // 좌우 흔들 폭
-//    const camSpeed = 1; // 흔들 속도
-//    camera.position.x = -1.3 + Math.sin(elapsed * camSpeed) * camAmplitude;
-//    camera.lookAt(0, 0, 0);
 
 
     renderer.render(scene, camera);

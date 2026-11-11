@@ -1,8 +1,0 @@
-{
-  "desired_loan_amount": 300000000,
-  "loan_term_years": "30년",
-  "rate_type": "변동금리",
-  "house_price": 700000000,
-  "house_address": "서울시 마포구",
-  "property_type": "아파트"
-}
