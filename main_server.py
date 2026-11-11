@@ -6,6 +6,7 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
 from typing import Any, Dict, List
 import math
+import os
 import threading
 import time
 import uuid
@@ -19,6 +20,9 @@ app = FastAPI()
 #  allow_origins=["*"]는 다른 사이트에서도 API를 호출할 수 있게 열어 둡니다.)
 templates = Jinja2Templates(directory="templates")
 app.mount("/static", StaticFiles(directory="static"), name="static")
+# assets/*.glb는 저장소에 포함하지 않으므로, 새로 clone해 폴더가 없으면 빈 폴더를 만들어 둡니다.
+# (폴더가 없으면 StaticFiles가 서버 시작 시 에러를 냅니다. glb가 없으면 배너 3D 장면만 404로 빠집니다.)
+os.makedirs("assets", exist_ok=True)
 app.mount("/assets", StaticFiles(directory="assets"), name="assets")
 
 

@@ -936,7 +936,7 @@ def llm_explain_and_finalize(u: UserInput, top_df: pd.DataFrame) -> List[RecItem
     # 1. LLM 설명 생성 (LLM이 고른 순서대로 최대 3개)
     try:
         completion = client.chat.completions.create(
-            model="gpt-3.5-turbo",
+            model="gpt-4o-mini",
             messages=[
                 {"role": "system", "content": EXPLAIN_PROMPT},
                 {"role": "user", "content": f"[사용자]{u.model_dump_json(exclude_none=True)}\n"
