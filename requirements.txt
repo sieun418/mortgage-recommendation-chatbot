@@ -1,0 +1,12 @@
+# Python 3.10 이상
+fastapi>=0.110
+uvicorn[standard]>=0.29
+jinja2>=3.1
+python-dotenv>=1.0
+pydantic>=2.5,<3
+numpy>=1.26
+pandas>=2.1
+openai>=1.40
+# ConversationSummaryBufferMemory가 LangChain 1.0에서 제거되어 1.0 미만으로 고정
+langchain>=0.3,<1.0
+langchain-openai>=0.2,<1.0
