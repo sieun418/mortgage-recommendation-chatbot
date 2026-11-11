@@ -1,32 +1,22 @@
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-import json
-from fastapi.middleware.cors import CORSMiddleware
-from openai import OpenAI
-import os
-import math
-
-from rec_product_logic_conv_F import UserInput, run_recommender, RecOutput
-
 from fastapi.encoders import jsonable_encoder
-from rec_product_logic_conv_F import invoke_chain
+from pydantic import BaseModel
+from typing import Any, Dict, List
+import math
+import threading
+import time
+import uuid
+
+from rec_product_logic_conv_F import run_recommender, invoke_chain, new_chat_memory
 
 app = FastAPI()
 
-# CORS 허용
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-
 # templates / static 연결
+# (CORS 미들웨어는 제거했습니다. 프론트엔드가 같은 서버에서 제공되므로 필요 없고,
+#  allow_origins=["*"]는 다른 사이트에서도 API를 호출할 수 있게 열어 둡니다.)
 templates = Jinja2Templates(directory="templates")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.mount("/assets", StaticFiles(directory="assets"), name="assets")
@@ -38,8 +28,7 @@ app.mount("/assets", StaticFiles(directory="assets"), name="assets")
 class Page1Data(BaseModel):
     loanAmount: int
     repaymentPeriod: str
-    rateType: str
-    # HTML에서 보내는 이름 그대로 유지
+    rateType: str  # HTML에서 보내는 이름 그대로 유지
 
 class Page2Data(BaseModel):
     housePrice: int
@@ -56,247 +45,181 @@ class ChatRequest(BaseModel):
 
 
 # ---------------------------
-# 입력 저장용 전역 dict
+# 세션별 상태 관리
 # ---------------------------
-user_inputs = {}
+# 이전에는 user_inputs / recommender_cache / LangChain memory / user_input.json이
+# 서버 전체에 하나뿐이어서, 동시 접속 시 사용자끼리 입력과 대화가 섞였습니다.
+# 이제 브라우저마다 쿠키(세션 ID)를 발급하고 상태를 세션별로 따로 보관합니다.
+# NOTE: 메모리 저장소이므로 서버를 재시작하면 세션이 초기화되고, 워커를 여러 개 띄우면 공유되지 않습니다.
+#       운영 환경에서는 Redis 같은 외부 저장소로 옮기는 것을 권장합니다.
+SESSION_COOKIE = "mortgage_sid"
+SESSION_TTL_SECONDS = 2 * 60 * 60  # 2시간 동안 요청이 없으면 세션 삭제
 
-# ---------------------------
-# 결괏값저장 dict
-# ---------------------------
-recommender_cache = []
+
+class SessionState:
+    def __init__(self) -> None:
+        self.inputs: Dict[str, Any] = {}          # 페이지 1~3 입력값
+        self.recommendations: List[dict] = []     # 최근 추천 결과
+        self.memory = new_chat_memory()           # 챗봇 대화 메모리
+        self.last_seen = time.time()
+        self.lock = threading.Lock()              # 같은 세션의 동시 요청 직렬화
+
+
+_sessions: Dict[str, SessionState] = {}
+_sessions_lock = threading.Lock()
+
+
+def _purge_expired_sessions(now: float) -> None:
+    expired = [sid for sid, s in _sessions.items() if now - s.last_seen > SESSION_TTL_SECONDS]
+    for sid in expired:
+        del _sessions[sid]
+
+
+def get_session(request: Request) -> SessionState:
+    sid = request.state.sid
+    now = time.time()
+    with _sessions_lock:
+        _purge_expired_sessions(now)
+        session = _sessions.get(sid)
+        if session is None:
+            session = _sessions[sid] = SessionState()
+        session.last_seen = now
+        return session
+
+
+def reset_session(request: Request) -> None:
+    with _sessions_lock:
+        _sessions[request.state.sid] = SessionState()
+
+
+def _is_valid_sid(sid: str) -> bool:
+    return bool(sid) and len(sid) == 32 and all(c in "0123456789abcdef" for c in sid)
+
+
+@app.middleware("http")
+async def session_middleware(request: Request, call_next):
+    if request.url.path.startswith(("/static", "/assets")):
+        return await call_next(request)
+
+    sid = request.cookies.get(SESSION_COOKIE, "")
+    if not _is_valid_sid(sid):
+        sid = uuid.uuid4().hex
+    request.state.sid = sid
+
+    response = await call_next(request)
+    # 요청이 올 때마다 쿠키 만료 시간을 연장 (세션 TTL과 동일)
+    response.set_cookie(
+        SESSION_COOKIE, sid,
+        max_age=SESSION_TTL_SECONDS, httponly=True, samesite="lax",
+    )
+    return response
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """NaN/Infinity를 None(null)으로 바꿉니다. JSONResponse는 NaN이 있으면 직렬화에 실패합니다."""
+    if isinstance(obj, float):
+        return None if (math.isnan(obj) or math.isinf(obj)) else obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
 
 # ---------------------------
 # 페이지 렌더링
 # ---------------------------
 @app.get("/", response_class=HTMLResponse)
-async def index(request: Request):
-    await reset_user_input()
-    return templates.TemplateResponse("banner.html", {"request": request})
+async def banner(request: Request):
+    # 첫 화면 진입 시 '이 사용자'의 입력·추천·대화만 초기화
+    reset_session(request)
+    return templates.TemplateResponse(request, "banner.html")
 
 @app.get("/page1", response_class=HTMLResponse)
-async def index(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+async def page1(request: Request):
+    return templates.TemplateResponse(request, "index.html")
 
 @app.get("/page2", response_class=HTMLResponse)
 async def page2(request: Request):
-    return templates.TemplateResponse("page2.html", {"request": request})
+    return templates.TemplateResponse(request, "page2.html")
 
 @app.get("/page3", response_class=HTMLResponse)
 async def page3(request: Request):
-    return templates.TemplateResponse("page3.html", {"request": request})
+    return templates.TemplateResponse(request, "page3.html")
 
 @app.get("/loan_analysis", response_class=HTMLResponse)
 def analysis_page(request: Request):
-    return templates.TemplateResponse(
-        "loan_analysis.html",
-        {"request": request}
-    )
-
-@app.get("/api/recommendations")
-def api_recommendations():
-    recommender_cache, rec_result = compute_recommendations()
-
-    # ---- 여기부터 신규 로직 ----
-    # 추천 결과가 있을 때만 LangChain 메모리에 저장
-    recommendations = []
-    if rec_result is not None:
-        recommendations = rec_result.get("recommendations", [])
-
-    if recommendations:  # 0개가 아니면 = 뭔가 있을 때만
-        invoke_chain(tool_output=recommendations)
-    else:
-        # 추천이 0개일 때는 과거 추천 결과를 덮어쓰지도, 새로 쓰지도 않음
-        # (더 깔끔하게 하려면 rec_product_logic_conv_F 쪽에서
-        #  "현재 조건에서는 추천 불가" 같은 문장을 메모리에 저장하는 함수 하나 만드는 것도 좋음)
-        pass
-    # ---- 신규 로직 끝 ----
-
-    safe_result = jsonable_encoder(rec_result)
-    # NaN/Infinity 방어
-    for rec in safe_result.get("recommendations", []):
-        for key in ["rate_min", "rate_max", "max_possible_loan"]:
-            value = rec.get(key, 0)
-            if (
-                value is None
-                or not isinstance(value, (int, float))
-                or math.isnan(value)
-                or math.isinf(value)
-            ):
-                rec[key] = 0  # 안전하게 0으로 치환
-    return JSONResponse(content=safe_result)
-
-
-# @app.get("/api/recommendations")
-# def api_recommendations():
-#     rec_result = compute_recommendations()
-#     invoke_chain(tool_output=rec_result["recommendations"])
-#     safe_result = jsonable_encoder(rec_result)
-#     # NaN/Infinity 방어
-#     for rec in safe_result.get("recommendations", []):
-#         for key in ["rate_min", "rate_max", "max_possible_loan"]:
-#             value = rec.get(key, 0)
-#             if value is None or not isinstance(value, (int, float)) or math.isnan(value) or math.isinf(value):
-#                 rec[key] = 0  # 안전하게 0으로 치
-#     return JSONResponse(content=safe_result)
+    return templates.TemplateResponse(request, "loan_analysis.html")
 
 @app.get("/loan_products", response_class=HTMLResponse)
 def loan_products_page(request: Request):
-    return templates.TemplateResponse(
-        "loan_products.html",
-        {"request": request}
-    )
+    return templates.TemplateResponse(request, "loan_products.html")
 
 @app.get("/product_detail", response_class=HTMLResponse)
 async def product_detail(request: Request):
-    return templates.TemplateResponse(
-        "product_detail.html",
-        {"request": request}
-    )
-
-
-# @app.get("/result", response_class=HTMLResponse)
-# async def result(request: Request):
-#     user_data = load_user_input()
-#     user_obj = json_to_user_input(user_data)
-#     rec_result: RecOutput = recommend_loans("load_product_terms.csv", user_obj)
-#
-#     # 페이지 1~4 데이터를 통합
-#     return templates.TemplateResponse("result.html", {"request": request, "result": rec_result,  # 추천 결과
-#             "user_input": user_data})
+    return templates.TemplateResponse(request, "product_detail.html")
 
 
 # ---------------------------
 # API (각 페이지 POST)
 # ---------------------------
 @app.post("/api/page1")
-async def api_page1(data: Page1Data):
-    # user_inputs['page1'] = data.dict()
-    # print("Page1 데이터:", data)  # 서버 콘솔 확인
-    user_inputs["desired_loan_amount"] = data.loanAmount
-    user_inputs["loan_term_years"] = data.repaymentPeriod
-    user_inputs["rate_type"] = data.rateType
-    print("현재 누적 데이터:", user_inputs)
-    save_json()
+async def api_page1(data: Page1Data, request: Request):
+    session = get_session(request)
+    with session.lock:
+        session.inputs["desired_loan_amount"] = data.loanAmount
+        session.inputs["loan_term_years"] = data.repaymentPeriod
+        session.inputs["rate_type"] = data.rateType
     return JSONResponse({"status": "ok"})
 
 @app.post("/api/page2")
-async def api_page2(data: Page2Data):
-    # user_inputs['page2'] = data.dict()
-    # print("Page2 데이터:", data)  # 서버 콘솔 확인
-    user_inputs["house_price"] = data.housePrice
-    user_inputs["house_address"] = data.houseAddress
-    user_inputs["property_type"] = data.collateralType
-    print("현재 누적 데이터:", user_inputs)
-    save_json()
+async def api_page2(data: Page2Data, request: Request):
+    session = get_session(request)
+    with session.lock:
+        session.inputs["house_price"] = data.housePrice
+        session.inputs["house_address"] = data.houseAddress
+        session.inputs["property_type"] = data.collateralType
     return JSONResponse({"status": "ok"})
 
 @app.post("/api/page3")
-async def api_page3(data: Page3Data):
-    # user_inputs['page3'] = data.dict()
-    # print("Page3 데이터:", data)
-    user_inputs["annual_income"] = data.income
-    user_inputs["house_owned"] = data.housingCount
-    user_inputs["is_first_homebuyer"] = data.firstHome
-    print("현재 누적 데이터:", user_inputs)
-    save_json()
-    print(user_inputs)
+async def api_page3(data: Page3Data, request: Request):
+    session = get_session(request)
+    with session.lock:
+        session.inputs["annual_income"] = data.income
+        session.inputs["house_owned"] = data.housingCount
+        session.inputs["is_first_homebuyer"] = data.firstHome
     return JSONResponse({"status": "ok"})
 
+
+# 추천 계산은 DB 조회·임베딩·LLM 호출로 오래 걸리는 동기 작업이므로 일반 def로 둡니다.
+# (FastAPI가 스레드풀에서 실행해 이벤트 루프를 막지 않습니다.)
+@app.get("/api/recommendations")
+def api_recommendations(request: Request):
+    session = get_session(request)
+    with session.lock:
+        rec_result = run_recommender(dict(session.inputs))
+        recommendations = rec_result.get("recommendations", []) if rec_result else []
+        session.recommendations = recommendations
+        # 추천이 있으면 최신 추천만 메모리에 저장, 없으면([]) 과거 추천이 남지 않도록 메모리 초기화
+        invoke_chain(tool_output=recommendations, memory=session.memory)
+
+    return JSONResponse(content=_sanitize_json(jsonable_encoder(rec_result)))
+
+
+# LLM 호출이 동기(blocking)이므로 async def가 아니라 def로 둡니다.
+# async def 안에서 동기 호출을 하면 응답이 올 때까지 서버 전체가 다른 요청을 처리하지 못합니다.
 @app.post("/api/chat")
-async def chat(req: ChatRequest):
-    user_msg = req.message
-
-    tool_output = recommender_cache if isinstance(recommender_cache, list) else None
-    # LangGraph 체인으로 질문을 보냄
-    result = invoke_chain(question=user_msg, tool_output=tool_output)
-
+def chat(req: ChatRequest, request: Request):
+    session = get_session(request)
+    with session.lock:
+        # 추천 결과는 /api/recommendations에서 이미 메모리에 반영했으므로 여기서는 다시 저장하지 않습니다.
+        # (이전에는 질문할 때마다 같은 추천 목록이 메모리에 중복 저장됐습니다.)
+        result = invoke_chain(question=req.message, tool_output=None, memory=session.memory)
     return {"reply": result.content}
 
 
-def save_json():
-    with open("user_input.json", "w", encoding="utf-8") as f:
-        json.dump(user_inputs, f, ensure_ascii=False, indent=2)
-
-def load_user_input() -> dict:
-    try:
-        with open("user_input.json", "r", encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {}
-
-def json_to_user_input(data: dict) -> UserInput:
-    return UserInput(
-        purpose=data.get("purpose", "기타"),
-        annual_income=int(data.get("monthlyIncome", 0)),
-        employment=data.get("employment", "기타"),
-        houses_owned={"무주택": 0, "1주택": 1, "다주택": 2}.get(data.get("housingStatus"), 0)
-
-    )
-
-
-
-
-def compute_recommendations():
-    global recommender_cache
-    user_data = load_user_input()
-
-    # dict 비교를 JSON 문자열로 변경 (값 기반 비교)
-    # prev_input_json = json.dumps(recommender_cache.get("input"), sort_keys=True)
-    # current_input_json = json.dumps(user_data, sort_keys=True)
-
-    # if prev_input_json != current_input_json:
-    rec_result = run_recommender(user_data)
-    print("사용자 입력이 변경되어 추천 재계산")
-    recommender_cache = rec_result.get("recommendations", [])
-    # recommender_cache["input"] = user_data
-    # else:
-
-    print(rec_result.get("recommendations", []))
-
-    return recommender_cache, rec_result
-
-# # ----------------------------
-# # (선택) user_input.json 리셋 API
-# # ----------------------------
-# @app.get("/reset-user-input")
-# async def reset_user_input():
-#     """
-#     user_input.json을 빈 객체로 초기화하는 엔드포인트 (선택)
-#     """
-#     try:
-#         with open("user_input.json", "w", encoding="utf-8") as f:
-#             f.write("{}")
-#         return {"status": "reset complete"}
-#     except Exception as e:
-#         return JSONResponse(
-#             status_code=500,
-#             content={"error": str(e)},
-#         )
-
 @app.get("/reset-user-input")
-async def reset_user_input():
-    """
-    user_input.json + 서버 메모리 캐시(user_inputs, recommender_cache) 초기화
-    """
-    global user_inputs, recommender_cache
-    try:
-        # 1) 서버 메모리(dict) 초기화
-        user_inputs.clear()
-        recommender_cache = []
-
-        # 2) 파일 초기화
-        with open("user_input.json", "w", encoding="utf-8") as f:
-            f.write("{}")
-
-        # 3) (선택) LangChain 메모리까지 비우고 싶으면 rec_product_logic_conv_F에
-        #    clear_memory() 같은 함수 하나 만들어서 여기서 호출하면 됨.
-        # from rec_product_logic_conv_F import clear_memory
-        # clear_memory()
-
-        return {"status": "reset complete"}
-    except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": str(e)},
-        )
-
+async def reset_user_input(request: Request):
+    """현재 사용자(세션)의 입력·추천 결과·대화 메모리를 초기화합니다."""
+    reset_session(request)
+    return {"status": "reset complete"}

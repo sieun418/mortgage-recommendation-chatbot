@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os, re, json, sqlite3, sys
+from functools import lru_cache
 from typing import List, Dict, Any, Optional, Tuple, Literal
 import numpy as np
 import pandas as pd
@@ -168,29 +169,109 @@ def _parse_annual_income(income_str: str) -> int:
     return _parse_korean_money_to_won(income_str)
 
 
+# --- 규제지역 판정 ---
+# 규제지역 목록의 기준은 bank_policy_terms.db의 '부동산_규제지역_정리' 테이블입니다.
+# 정책이 바뀌면 코드가 아니라 DB만 갱신하면 됩니다.
+# 아래 목록은 DB를 읽지 못할 때만 쓰는 예비값이며, DB와 같은 내용(10.15 대책 기준)으로 맞춰 두었습니다.
+_SEOUL_GU = [
+    "강남구", "강동구", "강북구", "강서구", "관악구", "광진구", "구로구", "금천구", "노원구",
+    "도봉구", "동대문구", "동작구", "마포구", "서대문구", "서초구", "성동구", "성북구", "송파구",
+    "양천구", "영등포구", "용산구", "은평구", "종로구", "중구", "중랑구",
+]
+_GYEONGGI_REGULATED = [
+    "과천시", "광명시", "성남시 분당구", "성남시 수정구", "성남시 중원구", "수원시 영통구",
+    "수원시 팔달구", "수원시 장안구", "안양시 동안구", "용인시 수지구", "의왕시", "하남시",
+]
+_FALLBACK_REGION_TABLE: Dict[str, List[str]] = {
+    "투기지역": ["서울시 강남구", "서울시 서초구", "서울시 송파구", "서울시 용산구"],
+    "투기과열지구": [f"서울시 {g}" for g in _SEOUL_GU] + [f"경기 {g}" for g in _GYEONGGI_REGULATED],
+    "조정대상지역": [f"서울시 {g}" for g in _SEOUL_GU] + [f"경기 {g}" for g in _GYEONGGI_REGULATED],
+}
+
+_PROVINCE_ALIASES = [
+    ("서울특별시", "서울"), ("서울시", "서울"),
+    ("경기도", "경기"),
+    ("인천광역시", "인천"), ("인천시", "인천"),
+    ("부산광역시", "부산"), ("부산시", "부산"),
+    ("대구광역시", "대구"), ("대구시", "대구"),
+    ("광주광역시", "광주"), ("대전광역시", "대전"), ("울산광역시", "울산"),
+    ("세종특별자치시", "세종"), ("세종시", "세종"),
+    ("강원특별자치도", "강원"), ("강원도", "강원"),
+    ("충청북도", "충북"), ("충청남도", "충남"),
+    ("전북특별자치도", "전북"), ("전라북도", "전북"), ("전라남도", "전남"),
+    ("경상북도", "경북"), ("경상남도", "경남"),
+    ("제주특별자치도", "제주"), ("제주도", "제주"),
+]
+_PROVINCES = (
+    "서울", "경기", "인천", "부산", "대구", "광주", "대전", "울산", "세종",
+    "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주",
+)
+
+
+def _normalize_address(address: str) -> str:
+    """'서울특별시 마포구', '서울시 마포구', '서울 마포구'를 모두 '서울마포구'로 맞춥니다."""
+    s = re.sub(r"\s+", "", address or "")
+    for long_name, short_name in _PROVINCE_ALIASES:
+        if s.startswith(long_name):
+            return short_name + s[len(long_name):]
+    return s
+
+
+def _address_in_region(addr_n: str, entry_n: str) -> bool:
+    """정규화된 주소가 규제지역 항목(예: '경기성남시분당구')에 속하는지 판단합니다."""
+    if addr_n.startswith(entry_n):
+        return True
+    # 주소에 시·도가 빠진 경우('성남시 분당구', '과천시'): '시' 단위 항목만 시·도 없이 비교합니다.
+    # '중구', '강서구'처럼 여러 시에 있는 구 이름은 시·도 없이는 판단할 수 없으므로 매칭하지 않습니다.
+    if not addr_n.startswith(_PROVINCES):
+        rest = entry_n[2:] if entry_n.startswith(_PROVINCES) else entry_n
+        if "시" in rest and addr_n.startswith(rest):
+            return True
+    return False
+
+
+@lru_cache(maxsize=1)
+def _load_region_table() -> Dict[str, List[str]]:
+    """정책 DB에서 규제지역 목록을 읽어 {구분: [정규화된 지역명]} 형태로 반환합니다."""
+    table: Dict[str, List[str]] = {}
+    if os.path.exists(POLICY_DB_PATH):  # sqlite3.connect는 파일이 없으면 빈 DB를 새로 만들어 버리므로 먼저 확인
+        try:
+            conn = sqlite3.connect(POLICY_DB_PATH)
+            try:
+                rows = conn.execute(
+                    'SELECT data_value FROM "부동산_규제지역_정리" ORDER BY rowid'
+                ).fetchall()
+            finally:
+                conn.close()
+            section = None
+            for (value,) in rows:
+                value = str(value or "").strip()
+                header = re.fullmatch(r"\[(.+)\]", value)
+                if header:
+                    section = header.group(1).strip()
+                    table.setdefault(section, [])
+                elif section and value:
+                    table[section].append(_normalize_address(value))
+        except Exception as e:
+            print(f"[WARN] 규제지역 DB 로드 실패, 예비 목록 사용: {e}")
+            table = {}
+
+    if not any(table.get(k) for k in ("투기과열지구", "조정대상지역")):
+        table = {k: [_normalize_address(x) for x in v] for k, v in _FALLBACK_REGION_TABLE.items()}
+    return table
+
+
 def _get_region_grade(address: str) -> Literal["투기과열지구", "조정대상지역", "비규제지역"]:
-    """주소 기반 가장 강한 규제 지역 등급을 반환합니다. (Source 4, 5, 6)"""
+    """주소 기반 가장 강한 규제 지역 등급을 반환합니다. (기준: 정책 DB '부동산_규제지역_정리')"""
+    addr_n = _normalize_address(address)
+    table = _load_region_table()
 
-    # 1. 투기과열지구 체크 (가장 강한 규제 순)
-    TUGI_LIST = [
-        "서울", "과천시", "성남시 분당구", "하남시", "대구 수성구",
-        "강남구", "서초구", "송파구", "용산구"
-    ]
-    if any(k in address for k in TUGI_LIST):
-        return "투기과열지구"
-
-    # 2. 조정대상지역 체크
-    JOJUNG_LIST = [
-        "고양시 일산동구", "고양시 일산서구", "광명시", "구리시", "남양주시", "화성시", "동탄", "부천시",
-        "수원시 영통구", "수원시 권선구", "수원시 장안구", "시흥시", "안양시 동안구", "안양시 만안구",
-        "안성시", "오산시", "용인시 수지구", "용인시 기흥구", "의왕시", "의정부시",
-        "인천 연수구", "인천 남동구", "인천 서구", "세종시",
-        "부산 해운대구", "부산 연제구", "부산 수영구", "부산 동래구"
-    ]
-    if any(k in address for k in JOJUNG_LIST):
-        return "조정대상지역"
-
-    # 3. 비규제지역
+    # 강한 규제 순서로 확인. 투기지역은 대출 규제상 투기과열지구와 같게 취급합니다.
+    for section, grade in (("투기지역", "투기과열지구"),
+                           ("투기과열지구", "투기과열지구"),
+                           ("조정대상지역", "조정대상지역")):
+        if any(_address_in_region(addr_n, entry) for entry in table.get(section, [])):
+            return grade
     return "비규제지역"
 
 
@@ -433,11 +514,22 @@ def retrieve_terms_for_product(row: pd.Series) -> str:
 # --- 2. 정책 LTV, DSR, 상환액 계산 (강화된 로직 적용) ---
 ##############################################################################################################
 
+# 정책 LTV (기준: bank_policy_terms.db '대상별_한도_정리')
+# 규제지역: 차주 유형별 LTV를 적용합니다.
+REGULATED_LTV_BY_BORROWER = {"생애최초": 0.70, "서민실수요자": 0.60, "일반차주": 0.40}
+# 비규제지역: 기본 70%. 우대 대상 차주가 일반차주보다 불리해지지 않도록 차주 유형별 값과 비교해 큰 값을 씁니다.
+NON_REGULATED_BASE_LTV = 0.70
+
+
 def compute_policy_ltv_and_reason(user: UserInput) -> Tuple[float, str, float]:
-    # ... (기존 compute_policy_ltv_and_reason 함수 유지) ...
     borrower_type = _determine_borrower_type(user)
     region_grade = _get_region_grade(user.house_address)
-    base_ltv_rate = 0.70 if borrower_type == "생애최초" else 0.60 if borrower_type == "서민실수요자" else 0.70 if region_grade == "비규제지역" else 0.40
+    # 지역을 먼저 판단한 뒤 그 안에서 차주 유형을 적용합니다.
+    # (이전 로직은 차주 유형을 먼저 봐서 비규제지역 서민·실수요자가 60%로, 일반차주 70%보다 낮게 나오는 역전이 있었습니다.)
+    if region_grade == "비규제지역":
+        base_ltv_rate = max(NON_REGULATED_BASE_LTV, REGULATED_LTV_BY_BORROWER[borrower_type])
+    else:
+        base_ltv_rate = REGULATED_LTV_BY_BORROWER[borrower_type]
     ltv_limit = user.house_price * base_ltv_rate
     statutory_max = 9_999_999_999
     if region_grade != "비규제지역":
@@ -449,8 +541,8 @@ def compute_policy_ltv_and_reason(user: UserInput) -> Tuple[float, str, float]:
             statutory_max = 200_000_000
     max_loan_ltv_cap = min(ltv_limit, statutory_max)
     reason = (
-        f"{borrower_type}에 따라 LTV {base_ltv_rate * 100:.1f}%를 적용했습니다. "
-        f"주소({user.house_address})는 **{region_grade}**입니다. "
+        f"주소({user.house_address})는 **{region_grade}**이며, "
+        f"{borrower_type} 기준 LTV {base_ltv_rate * 100:.1f}%를 적용했습니다. "
         f"주택가격 {user.house_price:,.0f}원 기준 LTV 한도는 {ltv_limit:,.0f}원이며, "
         f"법정 최대한도 {statutory_max:,.0f}원을 적용하여 최종 LTV/CAP 한도는 **{max_loan_ltv_cap:,.0f}원**으로 산정되었습니다."
     )
@@ -512,8 +604,33 @@ RE_ADAPTIVE_RANGE = re.compile(
     r'[^~]*~[^~]*'
     r'(?:ceiling_rate_value\s*(?P<max>\d{1,2}(?:\.\d+)?)\s*%)', re.I | re.S)
 
-# LTV 정규식 (유지)
-RE_LTV = re.compile(r'(LTV|담보인정비율|최대\s*적용\s*가능\s*LTV)[^0-9]{0,15}(?P<ltv>\d{1,3})\s*%(\s*(?!p))?', re.I)
+# 상품 LTV '한도' 정규식
+# 약관에 나오는 LTV 수치 대부분은 한도가 아니라 우대금리 조건("LTV 40%이하 : 연 0.1%p")이나
+# 금리 산정 기준("LTV60% 기준")입니다. 그래서 '최대'가 붙은 문맥만 상품 한도로 인정합니다.
+#   예) "담보인정비율 최대 80% 적용가능", "최대적용가능 LTV : 규제지역 50%, 생애최초 80%, 기본비율 70%"
+RE_LTV_LIMIT = re.compile(
+    r'(?:최대\s*적용\s*가능\s*(?:LTV|담보인정비율)'
+    r'|(?:LTV|담보인정비율)\s*(?:은|는|:)?\s*최대'
+    r'|최대\s*(?:LTV|담보인정비율))'
+    r'(?P<tail>[^\n]{0,80})',
+    re.I,
+)
+# tail 안의 정수 퍼센트(0.10% 같은 금리, 0.1%p 같은 우대폭은 제외)
+RE_PERCENT_INT = re.compile(r'(?<![\d.])(\d{2,3})\s*%(?!\s*p)', re.I)
+
+
+def _extract_product_ltv(text: str) -> Optional[float]:
+    """약관 텍스트에서 상품 자체의 최대 LTV(%)를 추출합니다. 한도 문맥이 없으면 None."""
+    for m in RE_LTV_LIMIT.finditer(text):
+        tail = m.group("tail")
+        # 다음 항목('- 대출한도:' 등)으로 넘어가기 전까지만 봅니다.
+        tail = re.split(r'\s-\s|\s\d+\.\s|[가-하]\.\s|▪|※', tail)[0]
+        values = [float(v) for v in RE_PERCENT_INT.findall(tail) if 10 <= float(v) <= 100]
+        if values:
+            # 차주 유형별로 여러 값이 나열된 경우 상품이 허용하는 최대치를 씁니다.
+            # 규제지역·차주 유형별 제한은 compute_policy_ltv_and_reason의 정책 LTV가 따로 적용합니다.
+            return max(values)
+    return None
 
 ###########################
 # --- 제출 서류 추출 정규 표현식 및 함수 ---
@@ -574,14 +691,8 @@ def extract_fixed_variable_rates_and_ltv(text: str) -> Tuple[
         if adaptive_min is not None and adaptive_max is not None and adaptive_min > adaptive_max:
             adaptive_min, adaptive_max = adaptive_max, adaptive_min
 
-    # 3. LTV 추출 (기존 로직 유지)
-    ml = RE_LTV.search(t)
-    if ml:
-        try:
-            ltv = float(ml.group('ltv'))
-            if ltv is not None and (ltv < 10 or ltv > 100): ltv = None
-        except Exception:
-            ltv = None
+    # 3. 상품 LTV 한도 추출 ('최대' 문맥만 인정, 우대금리 조건 LTV는 제외)
+    ltv = _extract_product_ltv(t)
 
     return locked_min, locked_max, adaptive_min, adaptive_max, ltv
 
@@ -691,15 +802,39 @@ def build_df_from_sqlite(db_path: str) -> pd.DataFrame:
 
 
 # --- 사용자 선호 금리 유형에 따른 금리 범위 포맷팅 함수 ---
+# 약관에서 금리를 찾지 못한 상품의 상환액·DSR 계산에만 쓰는 가정 금리(%).
+# 화면에는 이 값을 실제 금리처럼 보여주지 않고 '미기재(가정)'로 표시합니다.
+DEFAULT_RATE_PCT = 5.0
+
+
+def _nan_to_none(v):
+    """NaN/None을 None으로, 나머지는 float로 바꿉니다 (Pydantic·JSON 직렬화용)."""
+    if v is None:
+        return None
+    try:
+        return None if pd.isna(v) else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def _fmt_rate(r: pd.Series, user_pref: Literal["고정", "변동"]) -> str:
     """사용자 선호에 따라 고정/변동 금리 정보를 보기 좋은 문자열로 변환합니다."""
-    prefix = "locked" if user_pref == "고정" else "adaptive"
-    rmin = r.get(f"final_rate_min") if r.get(f"final_rate_min") is not None else r.get(f"{prefix}_min")
-    rmax = r.get(f"final_rate_max") if r.get(f"final_rate_max") is not None else r.get(f"{prefix}_max")
+    if bool(r.get("rate_is_estimated", False)):
+        return f"자료상 금리 미기재 (계산 시 연 {DEFAULT_RATE_PCT:.2f}% 가정)"
 
-    if pd.notna(rmin) and pd.notna(rmax): return f"{rmin:.2f}%~{rmax:.2f}%"
-    if pd.notna(rmin): return f"{rmin:.2f}%"
-    if pd.notna(rmax): return f"{rmax:.2f}%"
+    rmin = _nan_to_none(r.get("final_rate_min"))
+    rmax = _nan_to_none(r.get("final_rate_max"))
+    if rmin is None and rmax is None:  # score_products 이전 단계에서 호출된 경우
+        prefix = "locked" if user_pref == "고정" else "adaptive"
+        rmin = _nan_to_none(r.get(f"{prefix}_min"))
+        rmax = _nan_to_none(r.get(f"{prefix}_max"))
+
+    used = r.get("rate_type_used") or user_pref
+    label = "" if used == user_pref else f" ({used}금리 기준)"
+
+    if rmin is not None and rmax is not None: return f"{rmin:.2f}%~{rmax:.2f}%{label}"
+    if rmin is not None: return f"{rmin:.2f}%{label}"
+    if rmax is not None: return f"{rmax:.2f}%{label}"
     return f"자료상 {user_pref}금리 미기재"
 
 
@@ -1162,8 +1297,8 @@ def score_rule(product: pd.Series, user: UserInput, loan_amount: float) -> float
         rmin = product.get(f"{other_prefix}_min")
         rmax = product.get(f"{other_prefix}_max")
 
-    rmin = rmin if pd.notna(rmin) else 5.0
-    rmax = rmax if pd.notna(rmax) else 5.0
+    rmin = rmin if pd.notna(rmin) else (rmax if pd.notna(rmax) else DEFAULT_RATE_PCT)
+    rmax = rmax if pd.notna(rmax) else rmin
 
     avg_rate = (rmin + rmax) / 2
     rate_score = max(0, 100 - avg_rate * 10)
@@ -1235,20 +1370,25 @@ def score_products(df: pd.DataFrame, u: UserInput, rc: List[ReasoningStep]) -> p
         prefix = "locked" if user_pref == "고정" else "adaptive"
 
         # 선호 금리 사용 시도
-        rmin = r.get(f"{prefix}_min")
-        rmax = r.get(f"{prefix}_max")
+        rate_type_used = user_pref
+        rmin = _nan_to_none(r.get(f"{prefix}_min"))
+        rmax = _nan_to_none(r.get(f"{prefix}_max"))
 
-        # 선호 금리가 없으면, 다른 금리 사용 (계산은 해야 하므로)
-        if pd.isna(rmin) and pd.isna(rmax):
+        # 선호 금리가 없으면, 다른 금리 사용 (계산은 해야 하므로) — 어떤 유형을 썼는지 기록
+        if rmin is None and rmax is None:
             other_prefix = "adaptive" if user_pref == "고정" else "locked"
-            rmin = r.get(f"{other_prefix}_min")
-            rmax = r.get(f"{other_prefix}_max")
+            rate_type_used = "변동" if user_pref == "고정" else "고정"
+            rmin = _nan_to_none(r.get(f"{other_prefix}_min"))
+            rmax = _nan_to_none(r.get(f"{other_prefix}_max"))
 
-        # 둘 다 없으면 기본값 5.0%
-        rmin = rmin if pd.notna(rmin) else 5.0
-        rmax = rmax if pd.notna(rmax) else 5.0
-        rate_for_calc = (rmin + rmax) / 2.0
-        # --- [수정 끝] ---
+        # 둘 다 없으면 계산에만 가정 금리를 쓰고, 표시용 금리(final_rate_*)는 비워 둡니다.
+        rate_is_estimated = rmin is None and rmax is None
+        if rate_is_estimated:
+            rate_for_calc = DEFAULT_RATE_PCT
+        else:
+            rmin = rmin if rmin is not None else rmax
+            rmax = rmax if rmax is not None else rmin
+            rate_for_calc = (rmin + rmax) / 2.0
 
         ltv_max_prod = r.get("max_ltv")
 
@@ -1273,8 +1413,10 @@ def score_products(df: pd.DataFrame, u: UserInput, rc: List[ReasoningStep]) -> p
 
         return pd.Series({
             "score": round(s, 2),
-            "final_rate_min": rmin,  # 최종 계산에 사용된 Min 금리
-            "final_rate_max": rmax,  # 최종 계산에 사용된 Max 금리
+            "final_rate_min": rmin,  # 약관상 Min 금리 (없으면 None)
+            "final_rate_max": rmax,  # 약관상 Max 금리 (없으면 None)
+            "rate_type_used": rate_type_used,  # 실제로 사용한 금리 유형 (고정/변동)
+            "rate_is_estimated": rate_is_estimated,  # True면 가정 금리로 계산
             "rate_for_calc": rate_for_calc,
             "estimated_monthly_payment": calc_monthly_payment(u.desired_loan_amount, rate_for_calc / 100.0,
                                                               u.loan_term_years),
@@ -1333,17 +1475,16 @@ def llm_explain_and_finalize(u: UserInput, top_df: pd.DataFrame, rc: List[Reason
                     match_row = match.iloc[0]
                     outs.append(RecItem(
                         bank=llm_rec.bank, product=llm_rec.product, term_years=u.loan_term_years,
-                        # 최종 계산에 사용된 금리 값을 저장
-                        rate_min=match_row['final_rate_min'],
-                        rate_max=match_row['final_rate_max'],
-                        # --- [수정 끝] ---
-                        rate_range=llm_rec.rate_range,
+                        # 금리 수치는 LLM 출력이 아니라 계산값을 사용 (없으면 None)
+                        rate_min=_nan_to_none(match_row['final_rate_min']),
+                        rate_max=_nan_to_none(match_row['final_rate_max']),
+                        rate_range=_fmt_rate(match_row, u.fixed_or_variable_pref),
                         estimated_monthly_payment=match_row['estimated_monthly_payment'],
                         estimated_dsr=match_row['estimated_dsr'],
                         max_possible_loan=match_row['max_possible_loan'],
                         score=match_row['score'],
                         why=llm_rec.why,  # <--- LLM이 생성한 'why' 사용
-                        documents_required = match_row['documents_required']
+                        documents_required=match_row.get('documents_required', "제출 서류 정보 없음.")
                     ))
             except Exception as parse_e:
                 # rc.append(ReasoningStep(step="LLM 파싱 오류", detail=f"항목 파싱 실패: {parse_e.__class__.__name__}"))
@@ -1360,28 +1501,35 @@ def llm_explain_and_finalize(u: UserInput, top_df: pd.DataFrame, rc: List[Reason
             if len(outs) >= 3: break
             if any(o.product == r["product"] and o.bank == r["bank"] for o in outs): continue
 
-            # 규칙 기반 'why' 문구 생성: 합리적인 설명을 제공하여 사용자의 신뢰도를 높입니다.
-            rate_range_fmt = _fmt_rate(r, u.fixed_or_variable_pref)
+            # 규칙 기반 'why' 문구: 수치를 있는 그대로 전달하고 평가성 표현(우수/유리/낮음)은 쓰지 않습니다.
+            pref = u.fixed_or_variable_pref
+            rate_range_fmt = _fmt_rate(r, pref)
+            if bool(r.get("rate_is_estimated", False)):
+                rate_note = f"약관에서 금리를 확인하지 못해 연 {DEFAULT_RATE_PCT:.2f}%를 가정해 계산했습니다."
+            elif r.get("rate_type_used", pref) != pref:
+                rate_note = (f"이 상품은 {pref}금리 정보가 없어 {r.get('rate_type_used')}금리 "
+                             f"{rate_range_fmt.split(' (')[0]} 기준으로 계산했습니다.")
+            else:
+                rate_note = f"선호하신 {pref}금리 기준 예상 금리는 {rate_range_fmt}입니다."
 
             why_text = (
-                f"이 상품은 고객님이 선호하시는 **{u.fixed_or_variable_pref}** 금리 유형을 제공합니다. "
-                f"최저 금리는 **{r['final_rate_min']:.2f}%**({rate_range_fmt})로 금리 경쟁력이 우수하며, "
-                f"최대 대출 가능 한도 **{r['max_possible_loan']:,.0f}원**으로 희망액({u.desired_loan_amount:,.0f}원) 확보에 유리합니다. "
-                f"산정된 DSR은 **{r['estimated_dsr']:.3f}** 수준으로, 월 상환액({r['estimated_monthly_payment']:,.0f}원) 대비 상환 부담이 낮습니다."
+                f"{rate_note} "
+                f"정책 LTV·DSR 기준 최대 대출 가능액은 약 {r['max_possible_loan']:,.0f}원이며, "
+                f"희망액 {u.desired_loan_amount:,.0f}원 기준 월 상환액은 약 {r['estimated_monthly_payment']:,.0f}원, "
+                f"예상 DSR은 {r['estimated_dsr']:.1%}입니다. "
+                f"실제 금리와 한도는 우대 조건·심사 결과에 따라 달라질 수 있습니다."
             )
 
             outs.append(RecItem(
                 bank=r["bank"], product=r["product"], term_years=u.loan_term_years,
-                # 최종 계산에 사용된 금리 값을 저장
-                rate_min=r['final_rate_min'],
-                rate_max=r['final_rate_max'],
-                # --- [수정 끝] ---
+                rate_min=_nan_to_none(r['final_rate_min']),
+                rate_max=_nan_to_none(r['final_rate_max']),
                 rate_range=rate_range_fmt,
                 estimated_monthly_payment=r['estimated_monthly_payment'],
                 estimated_dsr=r['estimated_dsr'], max_possible_loan=r['max_possible_loan'],
                 score=r['score'],
                 why=why_text,
-                documents_required=r['documents_required'] # <-- 상세한 규칙 기반 설명 사용
+                documents_required=r.get('documents_required', "제출 서류 정보 없음.")
             ))
 
     # RAG 근거 추가 (수정된 retrieve_terms_for_product 함수 사용)
@@ -1512,13 +1660,20 @@ chat_llm = ChatOpenAI(model_name="gpt-4o-mini", # gpt-3.5-turbo
                  temperature=0)  # Modify model_name if you have access to GPT-4
 
 
-# 최근 대화가 max_token_limit을 초과할 경우에 요약하여 저장
-memory = ConversationSummaryBufferMemory(
-    llm = chat_llm, # 대화를 요약하며 메모리 저장하기 위한 기능의 llm 설정
-    max_token_limit = 7000, # 최근대화 토큰 수가 80을 넘어가면 요약, 2000, 5000
-    memory_key = 'chat_history', # 메모리에 "chat_history"라는 키로 대화를 저장, Default 값은 history
-    return_messages = True #  True로 설정 시 messages의 리스트형태로 histroy 항목을 반환, False로 설정 시 string으로 반환, Default 값은 False
-)
+def new_chat_memory() -> ConversationSummaryBufferMemory:
+    """사용자(세션)마다 독립된 대화 메모리를 만듭니다.
+    최근 대화가 max_token_limit을 초과하면 요약해서 저장합니다."""
+    return ConversationSummaryBufferMemory(
+        llm=chat_llm,                 # 대화 요약에 사용할 LLM
+        max_token_limit=7000,         # 최근 대화 토큰 수가 이 값을 넘으면 요약
+        memory_key='chat_history',    # 프롬프트의 MessagesPlaceholder 이름과 일치
+        return_messages=True,         # 메시지 리스트 형태로 반환
+    )
+
+
+# CLI 테스트(main) 등 세션 개념이 없는 곳에서 쓰는 기본 메모리.
+# 웹 서버는 세션마다 new_chat_memory()로 만든 메모리를 invoke_chain(memory=...)에 넘깁니다.
+memory = new_chat_memory()
 
 def load_memory(input):
     print( input )
@@ -1543,122 +1698,59 @@ prompt = ChatPromptTemplate.from_messages(
 )
 
 
-def invoke_chain(question: Optional[str] = None, tool_output: Optional[List[Dict[str, Any]]] = None):
-    """
-    도구 호출 결과(tool_output)를 메모리에 저장하거나,
-    질문(question)을 처리하고 결과를 메모리에 저장합니다.
-    """
-    # ------------------------------
-    # 1. 추천 결과가 0개거나 product가 0인 경우 → 메모리 초기화
-    # ------------------------------
-
-    print("tool_output:", tool_output)
-    if tool_output is None or len(tool_output) == 0:
-    # if not rec.get("product"):
-        print("test")
-        if question:
-            print("상품명이 0 또는 None → 메모리 초기화 수행")
-            # memory.chat_memory.messages = memory.chat_memory.messages[-2:]
-            memory.chat_memory.messages.clear()
-            # memory.clear()
-            result = chain.invoke({'question': question})
-
-            # memory.save_context(
-            #     {'input': question},
-            #     {'output': result.content}
-
-            # )
-
-            return result
-    # 추천 결과 중 product가 0인 경우
-    #     for rec in tool_output:
-    #     if not rec.get("product"):  # product가 0 또는 None 또는 '' 인 경우
-        # memory.clear()
-        # return None
-
-    # ------------------------------
-    # 2. tool_output 정상 저장 로직
-    # ------------------------------
-    if tool_output:
-        summary_list = []
-        for rec in tool_output:
-            summary_list.append({
-                "은행": rec['bank'],
-                "상품": rec['product'],
-                "금리범위": rec.get('rate_range', '정보 없음'),
-                "최대대출가능액": f"{rec['max_possible_loan']:,.0f}원",
-                "추천이유": rec['why']
-            })
-
-        summary_json = json.dumps(summary_list, indent=2, ensure_ascii=False)
-
-        input_message = '주택담보대출 추천해줘'
-        output_message = f"추천 상품 목록 (참조): {summary_json}"
-
-        memory.save_context(
-            {'input': input_message},
-            {'output': output_message}
+def _build_chain(mem: ConversationSummaryBufferMemory):
+    """주어진 메모리의 대화 기록을 프롬프트에 넣는 체인을 만듭니다."""
+    return (
+        RunnablePassthrough.assign(
+            chat_history=lambda _: mem.load_memory_variables({})['chat_history']
         )
+        | prompt
+        | chat_llm
+    )
 
-    # ------------------------------
-    # 3. 질문 처리 로직
-    # ------------------------------
+
+def invoke_chain(
+    question: Optional[str] = None,
+    tool_output: Optional[List[Dict[str, Any]]] = None,
+    memory: Optional[ConversationSummaryBufferMemory] = None,
+):
+    """
+    추천 결과(tool_output)를 메모리에 반영하거나, 질문(question)에 답하고 대화를 메모리에 저장합니다.
+
+    tool_output 의미:
+      None  → 추천 결과 변경 없음. 기존 메모리를 그대로 사용 (채팅 질문은 항상 None으로 호출)
+      []    → 현재 조건에서 추천 없음. 과거 추천이 섞이지 않도록 메모리를 비움
+      [...] → 새 추천 결과. 메모리를 비우고 최신 추천만 저장
+    memory: 세션별 메모리. 생략하면 모듈 기본 메모리를 사용합니다.
+    """
+    mem = memory if memory is not None else globals()["memory"]
+
+    # 1. 추천 결과 반영 (가장 최근 추천 한 번만 기준이 되도록 항상 비우고 다시 저장)
+    if tool_output is not None:
+        mem.clear()
+        if tool_output:
+            summary_list = []
+            for rec in tool_output:
+                summary_list.append({
+                    "은행": rec['bank'],
+                    "상품": rec['product'],
+                    "금리범위": rec.get('rate_range', '정보 없음'),
+                    "최대대출가능액": f"{rec['max_possible_loan']:,.0f}원",
+                    "추천이유": rec['why'],
+                })
+            summary_json = json.dumps(summary_list, indent=2, ensure_ascii=False)
+            mem.save_context(
+                {'input': '주택담보대출 추천해줘'},
+                {'output': f"추천 상품 목록 (참조): {summary_json}"},
+            )
+
+    # 2. 질문 처리
     if question:
-        result = chain.invoke({'question': question})
-
-        memory.save_context(
-            {'input': question},
-            {'output': result.content}
-
-        )
+        result = _build_chain(mem).invoke({'question': question})
+        mem.save_context({'input': question}, {'output': result.content})
         return result
 
-    # return None
-    # 1. tool_output 저장 로직 (질문 유무와 상관없이 실행 가능)
-    # if tool_output:
-    #     # 핵심 정보 추출 및 저장 로직 (이전 답변의 2번 개선 사항 적용)
-    #     summary_list = []
-    #     for rec in tool_output:
-    #         # LLM이 쉽게 참조할 수 있도록 핵심 정보만 추출
-    #         summary_list.append({
-    #             "은행": rec['bank'],
-    #             "상품": rec['product'], #
-    #             "금리범위": rec.get('rate_range', '정보 없음'),
-    #             "최대대출가능액": f"{rec['max_possible_loan']:,.0f}원",
-    #             "추천이유": rec['why']
-    #         })
-    #
-    #     summary_json = json.dumps(summary_list, indent=2, ensure_ascii=False)
-    #
-    #     # 메모리에 추천 결과를 AI 응답 형태로 저장 (LLM이 참고하도록 문맥 제공)
-    #     # LLM에게 전달할 인풋 메시지(가상의 사용자 요청)
-    #     input_message = '주택담보대출 추천해줘'
-    #     # 메모리에 저장할 아웃풋 메시지(추천 결과)
-    #     output_message = f"추천 상품 목록 (참조): {summary_json}"
-    #
-    #     # 여기서 메모리에 저장합니다.
-    #     memory.save_context(
-    #         {'input': input_message},
-    #         {'output': output_message}
-    #     )
-    #
-    # # 2. 질문 처리 로직 (question이 있을 때만 실행)
-    # if question:
-    #     # 이제, 기존 체인 호출 로직을 사용
-    #     # load_memory를 통해 이미 tool_output 저장 내역이 chat_history에 포함됨
-    #     result = chain.invoke({'question': question})
-    #
-    #     # 마지막 질문과 응답을 저장
-    #     memory.save_context(
-    #         {'input': question},
-    #         {'output': result.content}
-    #     )
-    #     return result
-    #
-    # # 질문이 없고 tool_output만 전달된 경우
-    # return None
-
-chain = RunnablePassthrough.assign(chat_history=load_memory) | prompt |  chat_llm
+    return None
 
 
 ##############################################################################################################

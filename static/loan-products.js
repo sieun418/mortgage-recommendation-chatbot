@@ -1,3 +1,17 @@
+// innerHTML에 넣는 텍스트(DB·LLM 출력)를 HTML로 해석되지 않게 이스케이프
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+// 금리 표시: 서버가 만든 rate_range를 우선 사용 (금리 미기재·다른 금리유형 기준 안내 포함)
+function formatRate(r) {
+  if (r.rate_range) return r.rate_range;
+  if (r.rate_min != null && r.rate_max != null) return `${r.rate_min}% ~ ${r.rate_max}%`;
+  return "금리 정보 없음";
+}
+
 // DOM 로드 후 실행
 document.addEventListener("DOMContentLoaded", async () => {
 
@@ -19,6 +33,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     termYears: r.term_years,
     minRate: r.rate_min,
     maxRate: r.rate_max,
+    rateText: formatRate(r),
     estimatedMonthlyPayment: r.estimated_monthly_payment,
     estimatedDSR: r.estimated_dsr,
     maxLimit: r.max_possible_loan,
@@ -43,6 +58,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       termYears: r.termYears,
       minRate: r.minRate,
       maxRate: r.maxRate,
+      rateText: r.rateText,
       estimatedMonthlyPayment: r.estimatedMonthlyPayment,
       estimatedDSR: r.estimatedDSR,
       maxLimit: r.maxLimit,
@@ -58,21 +74,21 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     card.innerHTML = `
       <div class="bank-row">
-        <div class="bank-name">${r.bankName}</div>
+        <div class="bank-name">${escapeHtml(r.bankName)}</div>
         ${r.recommended ? `<span class="badge">추천</span>` : ""}
       </div>
 
-      <div class="product-name">${r.productName}</div>
+      <div class="product-name">${escapeHtml(r.productName)}</div>
 
       <div class="info-row">
         <div class="rate-section">
           <p class="label">예상 금리</p>
-          <p class="rate-value">${r.minRate}% ~ ${r.maxRate}%</p>
+          <p class="rate-value">${escapeHtml(r.rateText)}</p>
         </div>
 
         <div class="limit-section">
           <p class="label">최대 한도</p>
-          <p class="limit-value">${(r.maxLimit / 100000000).toFixed(0)}억</p>
+          <p class="limit-value">${r.maxLimit != null ? (r.maxLimit / 100000000).toFixed(1) + "억" : "정보 없음"}</p>
         </div>
       </div>
     `;

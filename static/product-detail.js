@@ -34,9 +34,10 @@ window.location.href = "/"});
 if (selected) {
   productName.innerText = selected.productName || "상품명 없음";
   bankName.innerText = selected.bankName || "은행명 없음";
-  rateRange.innerText = selected.minRate !== undefined && selected.maxRate !== undefined
-    ? `${selected.minRate}% ~ ${selected.maxRate}%`
-    : "금리 정보 없음";
+  rateRange.innerText = selected.rateText
+    || (selected.minRate != null && selected.maxRate != null
+      ? `${selected.minRate}% ~ ${selected.maxRate}%`
+      : "금리 정보 없음");
   monthlyPayment.innerText = selected.estimatedMonthlyPayment
     ? Math.round(selected.estimatedMonthlyPayment).toLocaleString() + "원"
     : "0원";
@@ -46,10 +47,12 @@ if (selected) {
   productDescription.innerText = selected.description || "상품 설명이 없습니다.";
   let rawDocs = selected.requiredDocuments || "필요 서류 정보가 없습니다.";
   let preProcessedDocs = rawDocs.split(/\d+\./)[0].trim();
-  requiredDocuments.innerHTML = preProcessedDocs.replace(/\n/g, "<br>"); // 줄바꿈 유지
+  // DB 텍스트를 HTML로 해석하지 않도록 textContent + CSS 줄바꿈 사용
+  requiredDocuments.textContent = preProcessedDocs.replace(/\*\*/g, "");
+  requiredDocuments.style.whiteSpace = "pre-line";
 
 
   setTimeout(() => mainCard.classList.add("show"), 100);   // 메인 카드
   setTimeout(() => descriptionCard.classList.add("show"), 400);
   setTimeout(() => documentCard.classList.add("show"), 700);// 설명 카드
-}
+}
